@@ -296,23 +296,11 @@ export function AuthProvider({ children }) {
         setBgVerifying(true);
       }
 
-      // 1. 先快速检测 Supabase 是否可达（3 秒超时）
-      const reachable = await checkSupabaseHealth();
-      if (!reachable) {
-        // 健康检查失败 —— 这里不立即把 supabaseOk 设为 false，避免因为 HEAD 请求
-        // 被 CDN/代理 block 导致整站错误降级到 mock 数据。
-        // 保持 supabaseOk=null（乐观），让后续的 getSession / 数据查询自己去尝试；
-        // 若它们也失败，才会真正走降级分支。
-        console.warn('[Auth] Supabase 健康检查失败（HEAD 探活不通），仍乐观尝试后续查询，不强制降级');
-        if (!isBgMode && !hasCachedUser) {
-          // 没有缓存用户，本地兜底恢复一下，免得首屏空白
-          restoreLocalAuth();
-          setLoading(false);
-        }
-        // 不 return，继续尝试 getSession —— 让真正的 API 结果决定 supabaseOk
-      } else {
-        console.log('[Auth] Supabase 服务可达，开始恢复 session...', isBgMode ? '(后台)' : '');
-      }
+      // 探活与会话恢复并行，避免 HEAD 超时给首屏额外增加最多 10 秒等待。
+      // HEAD 失败不代表认证 API 不可用，由实际会话请求决定是否降级。
+      void checkSupabaseHealth().then((reachable) => {
+        if (!reachable) console.warn('[Auth] 后台健康检查失败，仍以实际 API 结果为准');
+      });
 
       try {
         // 2. 尝试获取 session（独立 5 秒超时，不依赖全局 fetch 超时）
@@ -425,8 +413,12 @@ export function AuthProvider({ children }) {
 
     initSession();
 
+    const profileTimers = new Set();
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
-      async (event, session) => {
+      (event, session) => {
+        // 新认证事件使尚未执行的旧资料查询失效（包括登出）。
+        profileTimers.forEach(clearTimeout);
+        profileTimers.clear();
         console.log('[Auth] onAuthStateChange:', event);
         // 健康检查失败时仍处理 SIGNED_IN：HEAD 探活可能被 CDN 拦截导致误判，
         // 但 auth 接口（POST）实际仍可用；跳过 SIGNED_IN 会导致登录后 profile 无法更新。
@@ -437,7 +429,8 @@ export function AuthProvider({ children }) {
           // 但有些邮箱/网络场景下 login() 提前返回或 setUser 未执行 → 这里兜底补一次
           if (event === 'SIGNED_IN') {
             // 延迟一个 tick，等 login() 里的 setUser 先生效
-            setTimeout(() => {
+            const timer = setTimeout(() => {
+              profileTimers.delete(timer);
               if (!userRef.current || userRef.current.id !== session.user.id) {
                 console.log('[Auth] SIGNED_IN 后发现 user 未同步，兜底 fetchProfile');
                 fetchProfile(session.user).catch(() => {
@@ -456,16 +449,27 @@ export function AuthProvider({ children }) {
                 });
               }
             }, 200);
+            profileTimers.add(timer);
             return;
           }
-          await fetchProfile(session.user);
+          // Supabase 2.78 在认证锁内等待此回调；回调内等待查询会形成死锁。
+          // INITIAL_SESSION / TOKEN_REFRESHED 等事件也必须在回调返回后查询。
+          const timer = setTimeout(() => {
+            profileTimers.delete(timer);
+            void fetchProfile(session.user);
+          }, 0);
+          profileTimers.add(timer);
         } else {
           setUser(null);
         }
       }
     );
 
-    return () => subscription?.unsubscribe();
+    return () => {
+      subscription?.unsubscribe();
+      profileTimers.forEach(clearTimeout);
+      profileTimers.clear();
+    };
   }, []);
 
   // ---- 页面可见时自动重检 Supabase 可达性（从离线模式恢复） ----

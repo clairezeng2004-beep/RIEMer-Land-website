@@ -411,15 +411,20 @@ export default function Tasks() {
     if (!isAuthenticated) return;
     if (!(isSupabaseConfigured && supabaseOk === true)) return;
     if (loadedFromServerRef.current) return;
-    loadedFromServerRef.current = true;
-
-    (async () => {
+    let cancelled = false;
+    let inFlight = false;
+    let retryTimer;
+    let retried = false;
+    const load = async () => {
+      if (cancelled || inFlight || loadedFromServerRef.current) return;
+      inFlight = true;
       try {
         console.log('[Tasks] 开始从 Supabase 拉取 tasks...');
         const { data, error } = await supabase
           .from('tasks')
           .select('*')
           .order('created_at', { ascending: false });
+        if (cancelled) return;
         if (error) throw error;
         const remote = (data || []).map(rowToTask);
         console.log('[Tasks] Supabase 返回', remote.length, '条数据');
@@ -441,11 +446,33 @@ export default function Tasks() {
         }
 
         setTasks(remote);
+        loadedFromServerRef.current = true;
       } catch (err) {
         // 表可能未创建 / 网络失败 —— 静默，继续使用本地数据
         console.warn('[Tasks] ❌ 从 Supabase 加载失败:', err);
+        // 暂时失败后自动重试一次；后续切回页面或网络恢复也可重试。
+        if (!cancelled && !retried) {
+          retried = true;
+          retryTimer = setTimeout(load, 2000);
+        }
+      } finally {
+        inFlight = false;
       }
-    })();
+    };
+    const retryWhenVisible = () => {
+      if (document.visibilityState === 'visible') void load();
+    };
+    void load();
+    window.addEventListener('online', load);
+    window.addEventListener('focus', retryWhenVisible);
+    document.addEventListener('visibilitychange', retryWhenVisible);
+    return () => {
+      cancelled = true;
+      clearTimeout(retryTimer);
+      window.removeEventListener('online', load);
+      window.removeEventListener('focus', retryWhenVisible);
+      document.removeEventListener('visibilitychange', retryWhenVisible);
+    };
   }, [isAuthenticated, supabaseOk]);
 
   const [showForm, setShowForm] = useState(false);
