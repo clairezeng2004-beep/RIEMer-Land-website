@@ -303,6 +303,34 @@ export async function deleteReply(commentId, replyId) {
 // ==================================================================
 // 计数
 // ==================================================================
+export async function getCommentCounts(targetType) {
+  const counts = Object.create(null);
+  if (shouldUseRemote()) {
+    try {
+      const page = 500;
+      for (let start = 0; ; start += page) {
+        const { data, error } = await supabase
+          .from('annotations')
+          .select('target_id')
+          .eq('target_type', targetType)
+          .order('id')
+          .range(start, start + page - 1);
+        if (error) throw error;
+        for (const { target_id: id } of data) counts[id] = (counts[id] || 0) + 1;
+        if (data.length < page) return counts;
+      }
+    } catch (err) {
+      console.warn('[commentService] 评论批量计数失败，使用本地记录', err);
+    }
+  }
+  const local = Object.create(null);
+  for (const comment of getLocalAll()) {
+    if (comment.targetType !== targetType) continue;
+    local[comment.targetId] = (local[comment.targetId] || 0) + 1;
+  }
+  return local;
+}
+
 export async function getCommentCount(targetType, targetId) {
   if (shouldUseRemote()) {
     try {

@@ -9,7 +9,7 @@ import EditableText from '../../components/EditableText';
 import CustomSelect from '../../components/CustomSelect';
 import ArticlePreviewModal from '../../components/ArticlePreviewModal';
 import { articlesData } from '../../data/siteData';
-import { getCommentCount } from '../../services/commentService';
+import { getCommentCounts } from '../../services/commentService';
 import {
   fetchAndParseArticle,
   generateSummaryAI,
@@ -389,30 +389,18 @@ export default function InternalArticles() {
     [userArticles],
   );
 
-  // ---- 异步批量加载每篇文章的评论数 ----
+  // 补图会频繁更新文章列表和进度，评论数只在进入管理页时批量读取一次。
   const [commentCounts, setCommentCounts] = useState({});
   useEffect(() => {
+    if (!articlesLoaded) return;
     let cancelled = false;
-    (async () => {
-      const ids = allArticles.map((a) => a.id);
-      const entries = await Promise.all(
-        ids.map(async (id) => {
-          try {
-            const n = await getCommentCount('article', id);
-            return [id, n];
-          } catch {
-            return [id, 0];
-          }
-        }),
-      );
-      if (!cancelled) {
-        setCommentCounts(Object.fromEntries(entries));
-      }
-    })();
+    getCommentCounts('article').then(counts => {
+      if (!cancelled) setCommentCounts(counts);
+    });
     return () => {
       cancelled = true;
     };
-  }, [allArticles]);
+  }, [articlesLoaded]);
 
   // 从所有文章中提取已有标签（按频次降序，用于标签建议）
   const existingTags = useMemo(() => {
@@ -1947,7 +1935,7 @@ export default function InternalArticles() {
             </div>
           </article>
           {filtered.map((article) => {
-            const commentCount = getCommentCount('article', article.id);
+            const commentCount = commentCounts[article.id] || 0;
             const canEditArchive = archivedArticleIds.has(article.id);
             const canManageArchive = canEditArchive && (
               isAdmin || (article.archivedById && String(article.archivedById) === String(user?.id))
