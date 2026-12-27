@@ -2066,6 +2066,11 @@
 .ia-modal--batch {
   max-width: 640px;
 }
+.ia-batch__backfill {
+  margin-bottom: var(--space-md);
+  max-width: 100%;
+  white-space: normal;
+}
 .ia-batch__desc {
   margin: 0 0 var(--space-md);
   font-size: var(--text-sm);

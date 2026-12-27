@@ -62,60 +62,102 @@ export function cleanTitle(rawTitle, dynamicPrefixes = []) {
 }
 
 /**
- * 从 HTML 中解析微信公众号文章元数据
+ * 仅接受微信公开文章的短链和长链。
  */
-function parseWechatArticle(html) {
+export function isWechatArticleUrl(value) {
+  if (typeof value !== 'string' || value.length > 4096) return false;
+  try {
+    const u = new URL(value);
+    return /^https?:$/.test(u.protocol) && u.host === 'mp.weixin.qq.com'
+      && !u.username && !u.password && !u.searchParams.has('tempkey')
+      && (/^\/s\/[\w-]+\/?$/.test(u.pathname)
+        || (u.pathname === '/s' && u.searchParams.has('mid') && u.searchParams.has('sn')));
+  } catch {
+    return false;
+  }
+}
+
+// 只使用微信指定的分享图。正文的第一张图可能是二维码或装饰图。
+function coverCandidates(html, meta) {
+  const sources = [meta['og:image'], meta['og:image:secure_url'], meta['og:image:url'],
+    meta['twitter:image'], meta.image];
+  for (const key of ['msg_cdn_url', 'cdn_url', 'cover_url', 'thumb_url']) {
+    const match = html.match(new RegExp(String.raw`\b${key}["']?\s*[:=]\s*["']([^"']{1,2048})["']`));
+    if (match) sources.push(match[1]);
+  }
+  const covers = new Set();
+  for (const source of sources) {
+    if (!source) continue;
+    const decoded = decodeHTMLEntities(source.replace(/\\(u00|x)([0-9a-f]{2})/gi,
+      (_, prefix, hex) => String.fromCharCode(parseInt(hex, 16))).replace(/\\\//g, '/')).trim();
+    if (!/^(?:https?:)?\/\//i.test(decoded)) continue;
+    try {
+      const u = new URL(decoded, 'https://mp.weixin.qq.com');
+      if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port
+        || !/^(?:mmbiz|mmbiz-qpic|mmbiz-qd|mmbiz-\d+)\.(?:qpic\.cn|qlogo\.cn)$/.test(u.hostname)
+        || u.pathname === '/') continue;
+      u.protocol = 'https:';
+      covers.add(u.href);
+    } catch { /* 忽略无效的图片地址 */ }
+  }
+  return [...covers];
+}
+
+export function parseWechatArticle(html) {
+  const meta = Object.create(null);
+  for (const [tag] of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const attrs = Object.create(null);
+    for (const [, key, , value] of tag.matchAll(/([\w:-]+)\s*=\s*(["'])(.*?)\2/gs)) {
+      attrs[key.toLowerCase()] = value;
+    }
+    const name = attrs.property || attrs.name || attrs.itemprop;
+    if (name && attrs.content) meta[name.toLowerCase()] ||= attrs.content;
+  }
   const result = {
     rawTitle: '',
     title: '',
     date: '',
     author: 'RIEMer Land',
     content: '',
+    covers: coverCandidates(html, meta),
+    biz: html.match(/\b(?:biz|__biz|bizuin)\s*=\s*(?:["']{2}\s*\|\|\s*)?["'](M[\w+/=]+)["']/)?.[1]
+      || html.match(/\bmsg_link\s*=\s*["'][^"']*?[?&]__biz=([\w+/=]+)/)?.[1] || '',
+    publishedAt: null,
   };
 
   // 提取标题：优先 og:title，其次 <title>
-  const ogTitleMatch = html.match(
-    /<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i
-  );
-  if (ogTitleMatch) {
-    result.rawTitle = decodeHTMLEntities(ogTitleMatch[1]);
+  if (meta['og:title']) {
+    result.rawTitle = decodeHTMLEntities(meta['og:title']);
   } else {
-    const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+    const titleMatch = html.match(/<h1[^>]*id=["']activity-name["'][^>]*>([^<]+)<\/h1>/i)
+      || html.match(/<title[^>]*>([^<]+)<\/title>/i);
     if (titleMatch) {
       result.rawTitle = decodeHTMLEntities(titleMatch[1]);
     }
+  }
+  result.rawTitle = result.rawTitle.trim();
+  if (!result.rawTitle || /^(微信公众平台|环境异常|访问异常|验证|安全验证|该内容已被发布者删除)$/.test(result.rawTitle)
+    || (!meta['og:title'] && !/id=["']js_content["']/.test(html))) {
+    throw new Error('微信未返回公开文章，可能需要验证或原文已失效');
   }
   result.title = cleanTitle(result.rawTitle);
 
   // 提取发布时间
   // 方式1: var ct = "1234567890"; (微信文章中的秒级时间戳)
-  const ctMatch = html.match(/var\s+ct\s*=\s*["'](\d{10})["']/);
+  const ctMatch = html.match(/\bct\s*=\s*["']?(\d{10})\b/)
+    || html.match(/\b(?:publish_time|create_time)\s*=\s*["']?(\d{10})\b/);
   if (ctMatch) {
-    const d = new Date(parseInt(ctMatch[1], 10) * 1000);
-    result.date = formatDate(d);
-  } else {
-    // 方式2: publish_time
-    const publishMatch = html.match(/publish_time\s*=\s*["'](\d{10})["']/);
-    if (publishMatch) {
-      const d = new Date(parseInt(publishMatch[1], 10) * 1000);
-      result.date = formatDate(d);
-    } else {
-      // 方式3: og:article:published_time 或文中日期
-      const ogDateMatch = html.match(
-        /<meta\s+property=["']article:published_time["']\s+content=["']([^"']+)["']/i
-      );
-      if (ogDateMatch) {
-        result.date = ogDateMatch[1].split('T')[0];
-      }
-    }
+    result.publishedAt = Number(ctMatch[1]) * 1000;
+  } else if (meta['article:published_time']) {
+    result.publishedAt = Date.parse(meta['article:published_time']) || null;
+  }
+  if (result.publishedAt) {
+    result.date = new Date(result.publishedAt + 8 * 3600_000).toISOString().slice(0, 10);
   }
 
   // 提取作者
-  const authorMatch = html.match(
-    /<meta\s+property=["']og:article:author["']\s+content=["']([^"']+)["']/i
-  );
-  if (authorMatch) {
-    result.author = decodeHTMLEntities(authorMatch[1]);
+  if (meta['og:article:author']) {
+    result.author = decodeHTMLEntities(meta['og:article:author']);
   } else {
     const nicknameMatch = html.match(/var\s+nickname\s*=\s*["']([^"']+)["']/);
     if (nicknameMatch) {
@@ -131,12 +173,7 @@ function parseWechatArticle(html) {
     result.content = stripHTML(contentMatch[1]).trim();
   } else {
     // fallback: og:description
-    const descMatch = html.match(
-      /<meta\s+property=["']og:description["']\s+content=["']([^"']+)["']/i
-    );
-    if (descMatch) {
-      result.content = decodeHTMLEntities(descMatch[1]);
-    }
+    result.content = decodeHTMLEntities(meta['og:description'] || '');
   }
 
   return result;
@@ -181,16 +218,6 @@ function stripHTML(html) {
     .trim();
   // 去除标签后再解码实体（微信文章中 &nbsp; 非常常见）
   return decodeHTMLEntities(text);
-}
-
-/**
- * 格式化日期为 YYYY-MM-DD
- */
-function formatDate(d) {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
 }
 
 /**
@@ -468,7 +495,7 @@ export function wechatArticleKey(rawUrl) {
  */
 export function extractWechatUrls(text) {
   const src = String(text || '');
-  const re = /https?:\/\/mp\.weixin\.qq\.com\/[^\s"'<>）)】\]]+/gi;
+  const re = /https?:\/\/mp\.weixin\.qq\.com\/[^\s"'<>）)】\],，；。]+/gi;
   const found = src.match(re) || [];
   const seen = new Set();
   const urls = [];
@@ -491,14 +518,11 @@ export function extractWechatUrls(text) {
  * @returns {Promise<{title, rawTitle, date, author, category, tags, excerpt, url, content}>}
  */
 export async function fetchAndParseArticle(url) {
-  if (!url || !url.includes('mp.weixin.qq.com')) {
+  if (!isWechatArticleUrl(url)) {
     throw new Error('请输入有效的微信公众号文章链接');
   }
 
-  // 通过代理接口获取 HTML
-  const proxyUrl = import.meta.env.DEV
-    ? `/api/fetch-article?url=${encodeURIComponent(url)}`
-    : `/api/fetch-article?url=${encodeURIComponent(url)}`;
+  const proxyUrl = `/api/fetch-article?format=article&url=${encodeURIComponent(url)}`;
 
   const response = await fetch(proxyUrl);
   if (!response.ok) {
@@ -506,12 +530,8 @@ export async function fetchAndParseArticle(url) {
     throw new Error(err.error || `抓取失败 (${response.status})`);
   }
 
-  const { html } = await response.json();
-  if (!html) {
-    throw new Error('未获取到文章内容');
-  }
-
-  const parsed = parseWechatArticle(html);
+  const { html, article } = await response.json();
+  const parsed = article || parseWechatArticle(html || '');
 
   const titleForInfer = parsed.title || parsed.rawTitle;
   const contentText = parsed.content;
@@ -524,6 +544,10 @@ export async function fetchAndParseArticle(url) {
     title: titleForInfer,
     date: parsed.date || new Date().toISOString().split('T')[0],
     author: parsed.author,
+    coverImage: parsed.coverImage || null,
+    coverError: parsed.coverError || '',
+    biz: parsed.biz,
+    publishedAt: parsed.publishedAt,
     category: inferCategory(titleForInfer, contentText),
     tags: inferTags(titleForInfer, contentText),
     excerpt: '',

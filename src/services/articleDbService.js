@@ -94,10 +94,17 @@ export async function addArticleToDb(article, userId) {
   let uploadedCoverPath = null;
   try {
     let coverImage = article.coverImage || article.cover_image || null;
+    let coverError = '';
     if (isImageDataUrl(coverImage)) {
-      const uploaded = await uploadArticleCover(coverImage, userId);
-      coverImage = uploaded.publicUrl;
-      uploadedCoverPath = uploaded.path;
+      try {
+        const uploaded = await uploadArticleCover(coverImage, userId);
+        coverImage = uploaded.publicUrl;
+        uploadedCoverPath = uploaded.path;
+      } catch (error) {
+        if (!article.allowMissingCover) throw error;
+        coverImage = null;
+        coverError = error.message || '封面上传失败';
+      }
     }
 
     const row = frontendToDb({ ...article, coverImage }, userId);
@@ -113,7 +120,7 @@ export async function addArticleToDb(article, userId) {
       return { ...article, _saveFailed: true, _saveError: error.message };
     }
 
-    return dbToFrontend(data);
+    return { ...dbToFrontend(data), coverError };
   } catch (err) {
     if (uploadedCoverPath) await removeArticleCover(uploadedCoverPath);
     console.warn('[ArticleDB] 添加文章异常:', err.message);
@@ -170,12 +177,15 @@ export async function updateArticleInDb(id, updates, options = {}) {
     if (updates.workItemId !== undefined) dbUpdates.work_item_id = updates.workItemId || null;
     dbUpdates.updated_at = new Date().toISOString();
 
-    const { data, error } = await supabase
+    let query = supabase
       .from('articles')
       .update(dbUpdates)
-      .eq('id', id)
-      .select('*')
-      .single();
+      .eq('id', id);
+    if (options.onlyMissingCover) {
+      // 抓取期间其他成员可能已补图或更换了原文。
+      query = query.eq('url', options.sourceUrl).or('cover_image.is.null,cover_image.eq.""');
+    }
+    const { data, error } = await query.select('*').maybeSingle();
 
     if (error) {
       if (uploadedCoverPath) await removeArticleCover(uploadedCoverPath);
@@ -185,7 +195,9 @@ export async function updateArticleInDb(id, updates, options = {}) {
 
     if (!data) {
       if (uploadedCoverPath) await removeArticleCover(uploadedCoverPath);
-      const error = '数据库没有返回已更新的文章，可能是记录不存在或当前账号没有更新权限。';
+      const error = options.onlyMissingCover
+        ? '封面或链接已变更，或没有更新权限，未覆盖原记录。'
+        : '数据库没有返回已更新的文章，可能是记录不存在或当前账号没有更新权限。';
       console.warn('[ArticleDB] 更新文章失败:', error);
       return { success: false, article: null, error };
     }

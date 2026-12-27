@@ -1191,11 +1191,13 @@ export function SiteContentProvider({ children }) {
     return saved;
   };
 
-  const updateArticle = async (id, updates, userId) => {
+  const updateArticle = async (id, updates, userId, { onlyMissingCover = false } = {}) => {
     const previousArticle = userArticles.find((article) => article.id === id);
     const result = await updateArticleInDb(id, updates, {
       userId,
       previousCoverImage: previousArticle?.coverImage,
+      onlyMissingCover,
+      sourceUrl: previousArticle?.url,
     });
     if (!result.success) return result;
 

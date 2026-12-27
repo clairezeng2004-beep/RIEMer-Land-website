@@ -12,14 +12,12 @@ import { articlesData } from '../../data/siteData';
 import { getCommentCount } from '../../services/commentService';
 import {
   fetchAndParseArticle,
-  generateSummary,
   generateSummaryAI,
-  inferCategory,
-  inferTags,
   cleanTitle,
   extractWechatUrls,
-  wechatArticleKey,
+  isWechatArticleUrl,
 } from '../../services/articleService';
+import { importWechatRow, planImports } from '../../services/wechatImport';
 import {
   FileText, Search, MessageSquare, Calendar, ArrowRight,
   Plus, Link2, Loader2, X, Check, Tag, AlertCircle,
@@ -29,7 +27,7 @@ import {
 import '../../components/CrossLinkToast.css';
 import './InternalArticles.css';
 import { fetchSetting, saveSetting, subscribeSetting, SITE_KEYS } from '../../services/siteSettingsService';
-import { isSupabaseConfigured } from '../../lib/supabase';
+import { fetchPublicRows, isSupabaseConfigured } from '../../lib/supabase';
 import { isImageDataUrl } from '../../services/articleCoverService';
 import {
   bindExistingTaskToWorkItem,
@@ -195,7 +193,7 @@ function buildCategoryMaps(cats) {
 export default function InternalArticles() {
   const { isAdmin, user } = useAuth();
   const {
-    userArticles, addArticle, updateArticle, deleteArticle,
+    userArticles, articlesLoaded, addArticle, updateArticle, deleteArticle,
     batchUpdateArticles, batchUpdateArticleCategories,
     migrateArticleCovers,
     internalConfig, updateInternalConfig,
@@ -947,7 +945,10 @@ export default function InternalArticles() {
         parsed.category,
       ]);
       const parsedWithCleanTitle = { ...parsed, title: cleanedTitle || parsed.title, url };
-      setDraft(parsedWithCleanTitle);
+      setDraft(prev => prev && ({
+        ...parsedWithCleanTitle,
+        coverImage: prev.coverImage && (!prev.url || prev.url === url) ? prev.coverImage : parsed.coverImage,
+      }));
       // 如果是从 Tasks 页带着 suggestedTitle 跳过来的，优先用抓取到的标题；
       // 抓取标题为空时用 suggestedTitle 兜底，避免用户要手动再输一次。
       setEditTitle(parsedWithCleanTitle.title || pendingSuggestedTitle || '');
@@ -1143,99 +1144,72 @@ export default function InternalArticles() {
     setShowBatchModal(false);
   };
 
-  // 已入库文章的"身份键"集合，用于批量判重
-  const existingArticleKeys = useMemo(() => {
-    const set = new Set();
-    for (const a of userArticles) {
-      if (a?.url) set.add(wechatArticleKey(a.url));
-    }
-    return set;
-  }, [userArticles]);
-
-  const runBatchImport = async () => {
-    const urls = extractWechatUrls(batchText);
-    if (urls.length === 0) {
-      setBatchRows([{ url: '', key: '', status: 'fail', title: '', error: '没识别到微信公众号链接' }]);
+  const missingCovers = userArticles.filter(a => !a.coverImage && isWechatArticleUrl(a.url));
+  const batchLock = useRef(false);
+  const runBatchImport = async ({ coversOnly = false, sync = null } = {}) => {
+    if (batchLock.current) return;
+    const urls = sync?.urls || (coversOnly ? missingCovers.map(a => a.url) : extractWechatUrls(batchText));
+    if (!urls.length) {
+      setBatchRows([{ status: 'fail', error: '没识别到微信公众号链接' }]);
       return;
     }
-
-    const seenThisRun = new Set();
-    const initial = urls.map((url) => {
-      const key = wechatArticleKey(url);
-      let status = 'pending';
-      if (seenThisRun.has(key)) status = 'dup';
-      else if (existingArticleKeys.has(key)) status = 'exists';
-      seenThisRun.add(key);
-      return { url, key, status, title: '', error: '' };
-    });
-    setBatchRows(initial);
+    batchLock.current = true;
     setBatchRunning(true);
-
-    const patch = (i, next) =>
-      setBatchRows((prev) => prev.map((r, idx) => (idx === i ? { ...r, ...next } : r)));
-
-    for (let i = 0; i < initial.length; i++) {
-      const row = initial[i];
-      if (row.status === 'exists' || row.status === 'dup') continue;
-      patch(i, { status: 'running' });
-      try {
-        const parsed = await fetchAndParseArticle(row.url);
-        const cleanedTitle = cleanTitle(parsed.rawTitle || parsed.title, [
-          ...seriesTitlePrefixes,
-          parsed.category,
-        ]) || parsed.title;
-
-        // 摘要：默认本地兜底；勾了 AI 就尝试 AI，失败退回本地
-        let excerpt = parsed.excerpt || generateSummary(parsed.content, 100);
-        if (batchAutoAI) {
-          try {
-            excerpt = await generateSummaryAI(cleanedTitle, parsed.content);
-          } catch {
-            /* AI 失败保留本地摘要 */
-          }
-        }
-
-        const newArticle = {
-          id: `user-${Date.now()}-${i}`,
-          title: cleanedTitle,
-          rawTitle: parsed.rawTitle || '',
-          author: parsed.author || 'RIEMer Land',
-          avatar: null,
-          coverImage: null,
-          date: parsed.date,
-          category: parsed.category || '',
-          tags: [],
-          excerpt,
-          outline: [],
-          url: parsed.url || row.url,
-          content: parsed.content,
-          archivedBy: user?.name || user?.nickname || '未知',
-          archivedById: user?.id || null,
-          archivedAt: new Date().toISOString(),
-          workItemId: null,
-        };
-
-        const saved = await addArticle(newArticle, user?.id);
-        if (saved?._localOnly || saved?._saveFailed) {
-          patch(i, { status: 'fail', title: cleanedTitle, error: saved._saveError || '云端未确认保存' });
+    const completed = [];
+    try {
+      // 自动任务必须读到最新的云端索引，断网时不能靠缓存判重。
+      const articles = sync
+        ? (await fetchPublicRows('articles', new URLSearchParams({
+          select: 'id,url,title,date,rawTitle:raw_title,coverImage:cover_image',
+        })))
+        : [...userArticles];
+      const rows = planImports(urls, articles, coversOnly);
+      setBatchRows(rows);
+      const patch = (i, next) =>
+        setBatchRows(prev => prev.map((r, idx) => idx === i ? { ...r, ...next } : r));
+      for (const [i, row] of rows.entries()) {
+        if (row.status !== 'pending') {
+          completed.push(row.url);
           continue;
         }
-        patch(i, { status: 'ok', title: cleanedTitle });
+        patch(i, { status: 'running' });
         try {
-          emitNotificationEvent('article.archive', {
-            operator: newArticle.archivedBy,
-            operatorUserId: user?.id,
-            title: cleanedTitle,
-            category: newArticle.category || '',
+          const result = await importWechatRow(row, {
+            user, articles, prefixes: seriesTitlePrefixes, autoAI: !sync && batchAutoAI,
+            installedAt: sync?.installedAt, addArticle, updateArticle, notify: emitNotificationEvent,
           });
-        } catch { /* 通知失败不影响归档 */ }
-      } catch (err) {
-        patch(i, { status: 'fail', error: err?.message || '抓取失败' });
+          patch(i, result);
+          if (!result.missingCover) completed.push(row.url);
+        } catch (err) {
+          patch(i, { status: 'fail', error: err?.message || '抓取失败' });
+        }
       }
+    } catch (err) {
+      setBatchRows([{ status: 'fail', error: err.message || '无法读取云端文章' }]);
+    } finally {
+      setBatchRunning(false);
+      batchLock.current = false;
+      if (sync) window.dispatchEvent(new CustomEvent('riemer:archived', { detail: completed }));
     }
-
-    setBatchRunning(false);
   };
+
+  // 只在扩展新开的后台页接收一批链接。URL 参数本身不能触发写入。
+  const syncStarted = useRef(false);
+  useEffect(() => {
+    if (!isAdmin || !user?.id || !articlesLoaded || location.hash !== '#wechat-sync' || syncStarted.current) return;
+    const receive = ({ detail }) => {
+      if (syncStarted.current || batchLock.current || !Number.isSafeInteger(detail?.installedAt)
+        || detail.installedAt <= 0 || !Array.isArray(detail.urls) || !detail.urls.length
+        || detail.urls.length > 20 || !detail.urls.every(isWechatArticleUrl)) return;
+      syncStarted.current = true;
+      setShowBatchModal(true);
+      setBatchText(detail.urls.join('\n'));
+      runBatchImport({ sync: detail });
+    };
+    window.addEventListener('riemer:published', receive);
+    window.dispatchEvent(new Event('riemer:ready'));
+    return () => window.removeEventListener('riemer:published', receive);
+  });
 
   // ---- 批量录入阅读量 ----
   const openReadNumModal = () => {
@@ -2401,6 +2375,9 @@ export default function InternalArticles() {
                       target: 'draft',
                       onChange: (coverImage) => setDraft((prev) => ({ ...prev, coverImage })),
                     })}
+                    {!draft.coverImage && draft.coverError && (
+                      <small>{draft.coverError}，也可以手动选图。</small>
+                    )}
                   </div>
 
                   {/* 元信息 */}
@@ -2774,9 +2751,15 @@ export default function InternalArticles() {
 
             <div className="ia-modal__body">
               <p className="ia-batch__desc">
-                把多条微信文章链接粘进来（一行一条，或整段文字都行，会自动识别）。
-                已归档过的会自动跳过；系列、日期、封面等抓取后可到「新建归档」逐条微调。
+                粘贴公众号文章链接，自动提取标题、正文和微信封面。已归档的文章只补缺失的封面，保留原有内容和配图。
               </p>
+              {missingCovers.length > 0 && (
+                <button type="button" className="btn btn-ghost ia-batch__backfill"
+                  disabled={batchRunning || !articlesLoaded}
+                  onClick={() => runBatchImport({ coversOnly: true })}>
+                  <ImagePlus size={16} /> 补齐已归档文章封面（{missingCovers.length} 篇）
+                </button>
+              )}
 
               <textarea
                 className="ia-batch__textarea"
@@ -2794,7 +2777,7 @@ export default function InternalArticles() {
                   onChange={(e) => setBatchAutoAI(e.target.checked)}
                   disabled={batchRunning}
                 />
-                <span>为每篇自动生成 AI 摘要（更准，但明显更慢）；不勾选则用本地摘要，可事后逐篇再点 AI 重写</span>
+                <span>为新文章生成 AI 摘要（耗时较长，默认使用本地摘要）</span>
               </label>
 
               {batchRows.length > 0 && (
@@ -2804,18 +2787,19 @@ export default function InternalArticles() {
                       <span className="ia-batch__status">
                         {r.status === 'ok' && <Check size={14} />}
                         {r.status === 'running' && <Loader2 size={14} className="ia-modal__spinner" />}
-                        {(r.status === 'exists' || r.status === 'dup') && <AlertCircle size={14} />}
+                        {['exists', 'dup', 'old'].includes(r.status) && <AlertCircle size={14} />}
                         {r.status === 'fail' && <X size={14} />}
                         {r.status === 'pending' && <ChevronDown size={14} />}
                       </span>
                       <span className="ia-batch__text">
                         <span className="ia-batch__label">
-                          {r.status === 'ok' && (r.title || '已归档')}
+                          {r.status === 'ok' && [r.title, r.note].filter(Boolean).join(' · ')}
+                          {r.status === 'old' && '早于助手安装时间，跳过'}
                           {r.status === 'running' && '抓取中…'}
                           {r.status === 'exists' && '已归档过，跳过'}
                           {r.status === 'dup' && '本次重复，跳过'}
                           {r.status === 'pending' && '等待中'}
-                          {r.status === 'fail' && (r.error || '失败')}
+                          {r.status === 'fail' && [r.title, r.error || '失败'].filter(Boolean).join(' · ')}
                         </span>
                         {r.url && <span className="ia-batch__url">{r.url}</span>}
                       </span>
@@ -2831,8 +2815,8 @@ export default function InternalArticles() {
               </button>
               <button
                 className="btn btn-primary"
-                onClick={runBatchImport}
-                disabled={batchRunning || !batchText.trim()}
+                onClick={() => runBatchImport()}
+                disabled={batchRunning || !articlesLoaded || !batchText.trim()}
               >
                 {batchRunning
                   ? <><Loader2 size={16} className="ia-modal__spinner" /> 处理中…</>
