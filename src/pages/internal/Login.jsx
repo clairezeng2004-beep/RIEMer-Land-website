@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 import { isSupabaseConfigured } from '../../lib/supabase';
@@ -11,14 +11,25 @@ import './Login.css';
 
 const SAVED_CREDENTIALS_KEY = 'riemer_saved_credentials';
 
+function readSavedLogin() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SAVED_CREDENTIALS_KEY));
+    return saved?.email && saved?.password ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
 // 视图模式：login | register | forgot | changePassword
 export default function Login() {
   const [view, setView] = useState('login');
-  const [email, setEmail] = useState('');
+  const loginEmailRef = useRef(null);
+  const [savedLogin, setSavedLogin] = useState(readSavedLogin);
+  const [email, setEmail] = useState(savedLogin?.email || '');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberPassword, setRememberPassword] = useState(false);
+  const [rememberPassword, setRememberPassword] = useState(Boolean(savedLogin));
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -66,6 +77,7 @@ export default function Login() {
   };
 
   const handleEmailSuggestionClick = (suggestion) => {
+    if (loginEmailRef.current) loginEmailRef.current.value = suggestion;
     setEmail(suggestion);
     setShowEmailSuggestions(false);
     setActiveEmailIdx(-1);
@@ -94,23 +106,6 @@ export default function Login() {
   const handleEmailFocus = () => {
     if (email.includes('@')) setShowEmailSuggestions(true);
   };
-
-  // 页面加载时恢复已保存的凭据
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem(SAVED_CREDENTIALS_KEY);
-      if (saved) {
-        const { email: savedEmail, password: savedPassword } = JSON.parse(saved);
-        if (savedEmail && savedPassword) {
-          setEmail(savedEmail);
-          setPassword(savedPassword);
-          setRememberPassword(true);
-        }
-      }
-    } catch {
-      localStorage.removeItem(SAVED_CREDENTIALS_KEY);
-    }
-  }, []);
 
   // 发送验证码倒计时
   useEffect(() => {
@@ -153,22 +148,24 @@ export default function Login() {
     e.preventDefault();
     clearMessages();
 
-    if (!email || !password) {
+    // 密码管理器可能只触发其中一个字段的 change，提交时读取两个输入框的实际值。
+    const fields = new FormData(e.currentTarget);
+    const username = fields.get('username').trim();
+    const loginPassword = fields.get('password');
+    if (!username || !loginPassword) {
       setError('请填写所有必填字段');
       return;
     }
 
     setSubmitting(true);
     try {
-      console.log('[Login] 开始登录...', { email });
-      const result = await login(email, password);
-      console.log('[Login] 登录结果:', result);
+      const result = await login(username, loginPassword);
       if (result.success) {
         trackEvent('login', { method: 'email' });
         if (rememberPassword) {
           localStorage.setItem(
             SAVED_CREDENTIALS_KEY,
-            JSON.stringify({ email, password })
+            JSON.stringify({ email: username, password: loginPassword })
           );
         } else {
           localStorage.removeItem(SAVED_CREDENTIALS_KEY);
@@ -282,6 +279,9 @@ export default function Login() {
         setSuccess(result.message);
         setNewPassword('');
         setConfirmPassword('');
+        localStorage.removeItem(SAVED_CREDENTIALS_KEY);
+        setSavedLogin(null);
+        setRememberPassword(false);
         // 3 秒后自动跳回登录
         setTimeout(() => switchView('login'), 3000);
       } else {
@@ -318,6 +318,8 @@ export default function Login() {
       setConfirmPassword('');
       // 清除已保存的凭据（密码已变更）
       localStorage.removeItem(SAVED_CREDENTIALS_KEY);
+      setSavedLogin(null);
+      setRememberPassword(false);
     } else {
       setError(result.message);
     }
@@ -413,29 +415,29 @@ export default function Login() {
 
         {/* ==================== 登录表单 ==================== */}
         {view === 'login' && (
-          <form onSubmit={handleLogin} className="login-card__form" autoComplete="off" data-lpignore="true">
-            {/* 隐藏的陷阱输入框，防止 macOS 密码自动填充悬浮提示 */}
-            <input type="text" name="trap-user" autoComplete="username" style={{ position: 'absolute', opacity: 0, height: 0, width: 0, padding: 0, border: 'none', pointerEvents: 'none' }} tabIndex={-1} aria-hidden="true" />
-            <input type="password" name="trap-pass" autoComplete="current-password" style={{ position: 'absolute', opacity: 0, height: 0, width: 0, padding: 0, border: 'none', pointerEvents: 'none' }} tabIndex={-1} aria-hidden="true" />
+          <form onSubmit={handleLogin} className="login-card__form" autoComplete="on" method="post">
             <div className="login-card__field">
-              <label className="login-card__label">
+              <label className="login-card__label" htmlFor="login-email">
                 <Mail size={16} /> 邮箱
               </label>
               <div className="login-card__email-wrap">
                 <input
-                  type="text"
+                  ref={loginEmailRef}
+                  id="login-email"
+                  name="username"
+                  type="email"
                   inputMode="email"
-                  value={email}
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  defaultValue={email}
                   onChange={handleEmailChange}
                   onKeyDown={handleEmailKeyDown}
                   onBlur={handleEmailBlur}
                   onFocus={handleEmailFocus}
                   placeholder="请输入邮箱地址"
                   className="login-card__input"
-                  autoComplete="off"
-                  name="login-email-nonauto"
-                  data-1p-ignore="true"
-                  data-lpignore="true"
                 />
                 {showEmailSuggestions && emailSuggestions.length > 0 && (
                   <ul className="login-card__email-suggestions">
@@ -455,20 +457,18 @@ export default function Login() {
             </div>
 
             <div className="login-card__field">
-              <label className="login-card__label">
+              <label className="login-card__label" htmlFor="login-password">
                 <Lock size={16} /> 密码
               </label>
               <div className="login-card__password-wrapper">
                 <input
+                  id="login-password"
+                  name="password"
                   type={showPassword ? 'text' : 'password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="current-password"
+                  defaultValue={savedLogin?.password || ''}
                   placeholder="请输入密码"
                   className="login-card__input"
-                  autoComplete="off"
-                  name="login-pwd-nonauto"
-                  data-1p-ignore="true"
-                  data-lpignore="true"
                 />
                 <button
                   type="button"

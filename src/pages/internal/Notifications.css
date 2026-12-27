@@ -171,6 +171,7 @@
 .notification-item__body {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .notification-item__top {
@@ -352,6 +353,12 @@
   .notification-item {
     flex-direction: column;
     gap: var(--space-sm);
+  }
+  .notification-item__body {
+    align-self: stretch;
+  }
+  .notification-item__meta {
+    flex-wrap: wrap;
   }
   .notification-item__actions {
     opacity: 1;
